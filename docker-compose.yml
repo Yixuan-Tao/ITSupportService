@@ -38,9 +38,9 @@ services:
       QDRANT_PORT: ${QDRANT_PORT:-6333}
       ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-https://api.minimaxi.com/anthropic}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
-      QWEN_API_BASE_URL: ${QWEN_API_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
-      QWEN_API_KEY: ${QWEN_API_KEY}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY}
       QWEN_EMBEDDING_MODEL: ${QWEN_EMBEDDING_MODEL:-text-embedding-v3}
+      QWEN_EMBEDDING_DIMENSION: ${QWEN_EMBEDDING_DIMENSION:-1024}
       JIRA_URL: ${JIRA_URL}
       JIRA_API_TOKEN: ${JIRA_API_TOKEN}
       JIRA_EMAIL: ${JIRA_EMAIL}
@@ -51,6 +51,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      qdrant:
+        condition: service_started
     restart: unless-stopped
 
   frontend:

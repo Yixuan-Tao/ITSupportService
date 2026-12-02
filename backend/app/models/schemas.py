@@ -8,7 +8,7 @@ Pydantic 数据模型定义
 """
 
 from pydantic import BaseModel
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 from datetime import datetime
 
 
@@ -128,6 +128,24 @@ class DocumentResponse(DocumentBase):
         from_attributes = True
 
 
+class TraceStepResponse(BaseModel):
+    """流程跟踪步骤响应模型"""
+    step_name: str
+    timestamp: datetime
+    input_data: Optional[Dict[str, Any]] = None
+    output_data: Optional[Dict[str, Any]] = None
+    description: str
+    duration_ms: float
+    prompt: Optional[str] = None
+
+
+class RetrievedDocResponse(BaseModel):
+    """检索文档响应模型"""
+    source: Optional[str] = None
+    content: Optional[str] = None
+    score: Optional[float] = None
+
+
 class ChatRequest(BaseModel):
     """
     聊天请求模型
@@ -151,11 +169,19 @@ class ChatResponse(BaseModel):
         conversation_id: 会话 ID
         intent: 识别出的用户意图
         references: 知识库引用的文档列表
+        trace_steps: 流程跟踪步骤
+        original_query: 原始用户问题
+        retrieved_docs: 检索到的文档
+        context_reconstruction: 上下文重组内容
     """
     response: str
     conversation_id: int
     intent: Optional[str] = None
     references: List[str] = []
+    trace_steps: List[TraceStepResponse] = []
+    original_query: Optional[str] = None
+    retrieved_docs: List[RetrievedDocResponse] = []
+    context_reconstruction: Optional[str] = None
 
 
 class FeedbackCreate(BaseModel):

@@ -2,7 +2,7 @@ fastapi
 uvicorn
 langgraph
 langchain-openai
-qdrant-client
+qdrant-client>=1.10.0
 sqlalchemy
 asyncpg
 psycopg2-binary
@@ -11,3 +11,18 @@ python-dotenv
 jira
 httpx
 sentence-transformers
+dashscope
+rank_bm25
+pytest
+httpx
+
+# 可观测性相关依赖
+opentelemetry-api
+opentelemetry-sdk
+opentelemetry-instrumentation-fastapi
+opentelemetry-instrumentation-httpx
+opentelemetry-instrumentation-sqlalchemy
+
+# 测试相关依赖
+pytest-asyncio
+pytest-mock

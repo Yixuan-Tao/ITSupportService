@@ -2,25 +2,33 @@
 API 路由模块 - 聊天、工单、文档管理接口
 
 提供以下 RESTful API 端点：
-- /chat: 聊天接口，处理用户消息并返回 Agent 响应
+- /chat: 聊天接口，处理用户消息并返回 Agent 响应（使用 LangGraph 工作流）
+- /chat/legacy: 旧版聊天接口（兼容原有实现）
 - /conversations: 会话管理，获取会话列表和详情
 - /tickets: 工单管理，创建和查询工单
 - /documents: 文档管理，上传和查询知识库文档
 - /feedback: 反馈管理，提交用户满意度反馈
 """
 
+import json
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
-from typing import List
+from typing import List, AsyncGenerator, Optional
 from app.models.database import get_db, Conversation, Message, Ticket, User, Document, Feedback
 from app.models.schemas import (
     ChatRequest, ChatResponse, ConversationResponse,
     TicketResponse, TicketCreate, DocumentResponse, DocumentCreate,
-    FeedbackCreate, FeedbackResponse
+    FeedbackCreate, FeedbackResponse, TraceStepResponse, RetrievedDocResponse
 )
 from app.services.vector_store import vector_store
 from app.services.llm import llm_service
 from app.services.jira import jira_service
+from app.services.memory_service import memory_service, MemoryItem
+from app.agent.workflow import agent_workflow
+from app.agent.state import AgentState, TicketInfo
+from datetime import datetime
+
 
 SYSTEM_PROMPT = """你是一个专业的 IT 支持助手，名字叫"小 IT"。
 
@@ -96,6 +104,323 @@ router = APIRouter()
 
 @router.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest, db: Session = Depends(get_db)):
+    """
+    使用 LangGraph 工作流的聊天接口
+    
+    处理用户消息，通过 Agent 工作流进行意图识别、知识检索、工具调用和回复生成。
+    支持长对话记忆，能够记住历史对话内容。
+    """
+    conversation_id = request.conversation_id
+
+    if conversation_id:
+        conversation = db.query(Conversation).filter(Conversation.id == conversation_id).first()
+        if not conversation:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+    else:
+        user_id = request.user_id
+        if not user_id:
+            default_user = db.query(User).filter(User.email == "default@local").first()
+            if not default_user:
+                default_user = User(name="Default User", email="default@local", role="user")
+                db.add(default_user)
+                db.commit()
+                db.refresh(default_user)
+            user_id = default_user.id
+
+        conversation = Conversation(user_id=user_id, status="active")
+        db.add(conversation)
+        db.commit()
+        db.refresh(conversation)
+        conversation_id = conversation.id
+
+    user_message = Message(
+        conversation_id=conversation_id,
+        role="user",
+        content=request.message
+    )
+    db.add(user_message)
+    db.commit()
+
+    history = db.query(Message).filter(
+        Message.conversation_id == conversation_id
+    ).order_by(Message.created_at).all()
+    history_messages = [{"role": m.role, "content": m.content} for m in history[:-1]]
+
+    related_memories = await memory_service.retrieve_memories(
+        query=request.message,
+        conversation_id=str(conversation_id),
+        top_k=3,
+        time_window_hours=24,
+        min_score=0.92
+    )
+
+    memory_context = ""
+    if related_memories:
+        memory_context = "\n\n以下是相关的历史对话：\n"
+        for mem in related_memories:
+            memory_context += f"【记忆】用户：{mem['user_message']}\n助手：{mem['assistant_response']}\n\n"
+
+    initial_state: AgentState = {
+        "messages": history_messages + [{"role": "user", "content": request.message + memory_context}],
+        "intent": None,
+        "retrieved_docs": [],
+        "ticket_info": TicketInfo(),
+        "needs_clarification": False,
+        "clarification_field": None,
+        "should_handoff": False,
+        "handoff_reason": None,
+        "should_submit_ticket": False,
+        "submitted_ticket_id": None,
+        "response": None,
+        "tool_calls": [],
+        "current_tool_call": None,
+        "tool_result": None,
+        "is_tool_call": False,
+        "trace_steps": [],
+        "original_query": None,
+        "requery_result": None,
+        "context_reconstruction": None
+    }
+
+    try:
+        result = await agent_workflow.ainvoke(initial_state)
+        response_text = result.get("response", "抱歉，我暂时无法回答您的问题。")
+        intent = result.get("intent", "faq")
+        docs = result.get("retrieved_docs", [])
+        ticket_id = result.get("submitted_ticket_id")
+        trace_steps = result.get("trace_steps", [])
+        original_query = result.get("original_query")
+        context_reconstruction = result.get("context_reconstruction")
+        summarization_prompt = result.get("summarization_prompt")
+    except Exception as e:
+        print(f"工作流执行失败: {e}")
+        response_text = "抱歉，服务暂时繁忙，请稍后再试。"
+        intent = "faq"
+        docs = []
+        ticket_id = None
+        trace_steps = []
+        original_query = None
+        context_reconstruction = None
+        summarization_prompt = None
+
+    assistant_message = Message(
+        conversation_id=conversation_id,
+        role="assistant",
+        content=response_text
+    )
+    db.add(assistant_message)
+
+    if ticket_id:
+        ticket = Ticket(
+            title=request.message[:100],
+            description=request.message,
+            category=intent,
+            priority=classify_priority(request.message),
+            status="open",
+            jira_id=ticket_id
+        )
+        db.add(ticket)
+
+    db.commit()
+
+    memory_item = MemoryItem(
+        conversation_id=str(conversation_id),
+        user_message=request.message,
+        assistant_response=response_text,
+        timestamp=datetime.now(),
+        intent=intent
+    )
+    await memory_service.add_memory(memory_item)
+
+    trace_step_responses = []
+    for step in trace_steps:
+        prompt = None
+        if step.step_name == "summarization" and summarization_prompt:
+            prompt = summarization_prompt
+        elif hasattr(step, 'prompt') and step.prompt:
+            prompt = step.prompt
+        
+        trace_step_responses.append(TraceStepResponse(
+            step_name=step.step_name,
+            timestamp=step.timestamp,
+            input_data=step.input_data,
+            output_data=step.output_data,
+            description=step.description,
+            duration_ms=step.duration_ms,
+            prompt=prompt
+        ))
+
+    return ChatResponse(
+        response=response_text,
+        conversation_id=conversation_id,
+        intent=intent,
+        references=[d.get("source", "") for d in docs],
+        trace_steps=trace_step_responses,
+        original_query=original_query,
+        retrieved_docs=[
+            RetrievedDocResponse(
+                source=d.get("source"),
+                content=d.get("content", "")[:500] if d.get("content") else None,
+                score=d.get("score")
+            )
+            for d in docs
+        ],
+        context_reconstruction=context_reconstruction
+    )
+
+
+@router.post("/chat/stream")
+async def chat_stream(request: ChatRequest, db: Session = Depends(get_db)):
+    """
+    流式聊天接口
+    
+    使用 Server-Sent Events (SSE) 流式返回响应。
+    """
+    conversation_id = request.conversation_id
+
+    if conversation_id:
+        conversation = db.query(Conversation).filter(Conversation.id == conversation_id).first()
+        if not conversation:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+    else:
+        user_id = request.user_id
+        if not user_id:
+            default_user = db.query(User).filter(User.email == "default@local").first()
+            if not default_user:
+                default_user = User(name="Default User", email="default@local", role="user")
+                db.add(default_user)
+                db.commit()
+                db.refresh(default_user)
+            user_id = default_user.id
+
+        conversation = Conversation(user_id=user_id, status="active")
+        db.add(conversation)
+        db.commit()
+        db.refresh(conversation)
+        conversation_id = conversation.id
+
+    user_message = Message(
+        conversation_id=conversation_id,
+        role="user",
+        content=request.message
+    )
+    db.add(user_message)
+    db.commit()
+
+    async def generate_response() -> AsyncGenerator[str, None]:
+        nonlocal conversation_id
+        
+        history = db.query(Message).filter(
+            Message.conversation_id == conversation_id
+        ).order_by(Message.created_at).all()
+        history_messages = [{"role": m.role, "content": m.content} for m in history[:-1]]
+
+        related_memories = await memory_service.retrieve_memories(
+            query=request.message,
+            conversation_id=str(conversation_id),
+            top_k=3,
+            time_window_hours=24,
+            min_score=0.92
+        )
+
+        memory_context = ""
+        if related_memories:
+            memory_context = "\n\n以下是相关的历史对话：\n"
+            for mem in related_memories:
+                memory_context += f"【记忆】用户：{mem['user_message']}\n助手：{mem['assistant_response']}\n\n"
+
+        initial_state: AgentState = {
+            "messages": history_messages + [{"role": "user", "content": request.message + memory_context}],
+            "intent": None,
+            "retrieved_docs": [],
+            "ticket_info": TicketInfo(),
+            "needs_clarification": False,
+            "clarification_field": None,
+            "should_handoff": False,
+            "handoff_reason": None,
+            "should_submit_ticket": False,
+            "submitted_ticket_id": None,
+            "response": None,
+            "tool_calls": [],
+            "current_tool_call": None,
+            "tool_result": None,
+            "is_tool_call": False
+        }
+
+        try:
+            result = await agent_workflow.ainvoke(initial_state)
+            response_text = result.get("response", "抱歉，我暂时无法回答您的问题。")
+            intent = result.get("intent", "faq")
+            docs = result.get("retrieved_docs", [])
+            ticket_id = result.get("submitted_ticket_id")
+            
+            response_data = {
+                "type": "message",
+                "content": response_text,
+                "conversationId": conversation_id,
+                "intent": intent,
+                "references": [d.get("source", "") for d in docs]
+            }
+            
+            yield f"data: {json.dumps(response_data, ensure_ascii=False)}\n\n"
+            
+            assistant_message = Message(
+                conversation_id=conversation_id,
+                role="assistant",
+                content=response_text
+            )
+            db.add(assistant_message)
+
+            if ticket_id:
+                ticket = Ticket(
+                    title=request.message[:100],
+                    description=request.message,
+                    category=intent,
+                    priority=classify_priority(request.message),
+                    status="open",
+                    jira_id=ticket_id
+                )
+                db.add(ticket)
+
+            db.commit()
+
+            memory_item = MemoryItem(
+                conversation_id=str(conversation_id),
+                user_message=request.message,
+                assistant_response=response_text,
+                timestamp=datetime.now(),
+                intent=intent
+            )
+            await memory_service.add_memory(memory_item)
+
+        except Exception as e:
+            print(f"工作流执行失败: {e}")
+            error_data = {
+                "type": "error",
+                "content": f"抱歉，服务暂时繁忙，请稍后再试。"
+            }
+            yield f"data: {json.dumps(error_data, ensure_ascii=False)}\n\n"
+
+    response = StreamingResponse(
+        generate_response(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Credentials": "true"
+        }
+    )
+    return response
+
+
+@router.post("/chat/legacy", response_model=ChatResponse)
+async def chat_legacy(request: ChatRequest, db: Session = Depends(get_db)):
+    """
+    旧版聊天接口（兼容原有实现）
+    
+    直接调用 LLM 和向量检索，不使用 LangGraph 工作流。
+    """
     conversation_id = request.conversation_id
 
     if conversation_id:
@@ -215,7 +540,6 @@ async def create_ticket(ticket: TicketCreate, db: Session = Depends(get_db)):
     db.add(db_ticket)
     db.commit()
 
-    # 尝试创建 Jira 工单
     jira_issue_key = None
     try:
         result = jira_service.create_issue(

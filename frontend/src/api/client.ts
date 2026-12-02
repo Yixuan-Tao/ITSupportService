@@ -17,11 +17,31 @@ export interface ChatRequest {
   user_id?: number;
 }
 
+export interface TraceStep {
+  step_name: string;
+  timestamp: string;
+  input_data?: Record<string, any>;
+  output_data?: Record<string, any>;
+  description: string;
+  duration_ms: number;
+  prompt?: string;
+}
+
+export interface RetrievedDoc {
+  source?: string;
+  content?: string;
+  score?: number;
+}
+
 export interface ChatResponse {
   response: string;
   conversation_id: number;
   intent?: string;
   references: string[];
+  trace_steps: TraceStep[];
+  original_query?: string;
+  retrieved_docs: RetrievedDoc[];
+  context_reconstruction?: string;
 }
 
 export interface Ticket {

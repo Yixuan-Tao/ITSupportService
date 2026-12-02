@@ -1,17 +1,37 @@
 "use client";
 
 import { useState, useRef, useEffect } from "react";
-import { chatApi, ChatMessage } from "@/api/client";
+import { chatApi, ChatMessage, ChatResponse } from "@/api/client";
 
 interface ChatProps {
   className?: string;
+  onResponse?: (response: ChatResponse) => void;
 }
 
-export default function Chat({ className = "" }: ChatProps) {
+interface ErrorInfo {
+  type: "network" | "timeout" | "server" | "unknown";
+  message: string;
+}
+
+const getErrorMessage = (error: unknown): ErrorInfo => {
+  if (error instanceof Error) {
+    if (error.message.includes("fetch") || error.message.includes("network")) {
+      return { type: "network", message: "网络连接失败，请检查网络设置后重试。" };
+    }
+    if (error.message.includes("timeout")) {
+      return { type: "timeout", message: "请求超时，请稍后再试。" };
+    }
+    return { type: "server", message: `服务异常：${error.message}` };
+  }
+  return { type: "unknown", message: "未知错误，请稍后再试。" };
+};
+
+export default function Chat({ className = "", onResponse }: ChatProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [conversationId, setConversationId] = useState<number | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState<ErrorInfo | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   const scrollToBottom = () => {
@@ -22,6 +42,13 @@ export default function Chat({ className = "" }: ChatProps) {
     scrollToBottom();
   }, [messages]);
 
+  useEffect(() => {
+    if (error) {
+      const timer = setTimeout(() => setError(null), 5000);
+      return () => clearTimeout(timer);
+    }
+  }, [error]);
+
   const handleSend = async () => {
     if (!input.trim() || isLoading) return;
 
@@ -30,6 +57,7 @@ export default function Chat({ className = "" }: ChatProps) {
     const currentInput = input;
     setInput("");
     setIsLoading(true);
+    setError(null);
 
     try {
       const response = await chatApi.sendMessage({
@@ -43,14 +71,27 @@ export default function Chat({ className = "" }: ChatProps) {
         content: response.response,
       };
       setMessages((prev) => [...prev, assistantMessage]);
-    } catch (error) {
-      console.error("发送消息失败:", error);
+      
+      onResponse?.(response);
+    } catch (err) {
+      console.error("发送消息失败:", err);
+      const errorInfo = getErrorMessage(err);
+      setError(errorInfo);
       setMessages((prev) => [
         ...prev,
-        { role: "assistant", content: "抱歉，服务暂时不可用，请稍后再试。" },
+        { role: "assistant", content: errorInfo.message },
       ]);
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handleRetry = () => {
+    if (messages.length > 0) {
+      const lastUserMessage = messages[messages.length - 1];
+      if (lastUserMessage.role === "user") {
+        setInput(lastUserMessage.content);
+      }
     }
   };
 
@@ -144,6 +185,23 @@ export default function Chat({ className = "" }: ChatProps) {
             </div>
           </div>
         ))}
+
+        {error && (
+          <div className="flex justify-center">
+            <div className="flex items-center gap-2 bg-red-50 border border-red-200 rounded-lg px-4 py-2">
+              <svg className="w-4 h-4 text-red-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+              </svg>
+              <span className="text-sm text-red-600">{error.message}</span>
+              <button
+                onClick={handleRetry}
+                className="text-sm text-red-500 hover:text-red-700 font-medium ml-2"
+              >
+                重试
+              </button>
+            </div>
+          </div>
+        )}
 
         {isLoading && (
           <div className="flex justify-start">
